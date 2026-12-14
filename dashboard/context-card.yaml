@@ -1,0 +1,46 @@
+type: vertical-stack
+cards:
+  - type: entities
+    title: Household context
+    show_header_toggle: false
+    entities:
+      - sensor.household_occupancy
+      - sensor.household_confidence
+      - sensor.household_phase
+      - sensor.household_quiet_level
+      - sensor.household_reason
+      - sensor.household_arrival
+      - binary_sensor.household_inputs_valid
+      - input_select.household_override_choice
+      - timer.household_override
+      - type: button
+        name: Renew override for two hours
+        action_name: Renew
+        tap_action:
+          action: perform-action
+          perform_action: timer.start
+          target:
+            entity_id: timer.household_override
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - sensor.household_occupancy
+      - sensor.household_phase
+      - binary_sensor.household_motion
+      - binary_sensor.household_resting
+  - type: entities
+    title: Recommendations
+    show_header_toggle: false
+    entities:
+      - binary_sensor.household_recommend_auto_lights
+      - binary_sensor.household_recommend_bright_lights
+      - binary_sensor.household_recommend_voice
+      - binary_sensor.household_recommend_entertainment
+      - binary_sensor.household_recommend_music_start
+      - binary_sensor.household_recommend_vacuum
+      - binary_sensor.household_recommend_noisy_appliances
+      - binary_sensor.household_recommend_away_shutdown
+      - binary_sensor.household_recommend_goodnight
+      - binary_sensor.household_recommend_comfort
+      - binary_sensor.household_recommend_welcome
+      - binary_sensor.household_recommend_blinds_open
