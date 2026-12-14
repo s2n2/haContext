@@ -1,0 +1,478 @@
+# haContext | observation by default
+input_boolean:
+  household_context_enabled:
+    name: Household context enabled
+    initial: false
+  household_ready:
+    name: Household ready
+    initial: false
+
+input_select:
+  household_override_choice:
+    name: Household override choice
+    options:
+      - Automatic
+      - Guests
+      - Entertaining
+      - Movie
+      - Working from home
+      - Someone resting
+      - Cleaning
+      - Do not disturb
+
+timer:
+  household_override:
+    duration: "02:00:00"
+    restore: true
+
+input_text:
+  household_last_night:
+    name: Household last night
+    max: 10
+
+automation:
+  - id: hacontext_startup
+    alias: Household startup
+    triggers:
+      - trigger: homeassistant
+        event: start
+    actions:
+      - delay: "00:02:00"
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.household_ready
+
+  - id: hacontext_override
+    alias: Household override expiry
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_select.household_override_choice
+        to: null
+        id: choice
+      - trigger: state
+        entity_id: timer.household_override
+        to: "idle"
+        id: expiry
+      - trigger: homeassistant
+        event: start
+        id: startup
+    actions:
+      - choose:
+          - conditions: "{{ trigger.id == 'choice' and trigger.from_state is not none and trigger.from_state.state not in ['unknown','unavailable'] }}"
+            sequence:
+              - if: "{{ is_state('input_select.household_override_choice','Automatic') }}"
+                then:
+                  - action: timer.cancel
+                    target:
+                      entity_id: timer.household_override
+                else:
+                  - action: timer.start
+                    target:
+                      entity_id: timer.household_override
+        default:
+          - condition: state
+            entity_id: timer.household_override
+            state: "idle"
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.household_override_choice
+            data:
+              option: Automatic
+
+  - id: hacontext_night
+    alias: Household record bedtime
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.household_recommend_goodnight
+        to: "on"
+    actions:
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.household_last_night
+        data:
+          value: "{{ (now()-timedelta(hours=4)).date() | string }}"
+
+template:
+  - sensor:
+      - name: Household sources
+        unique_id: hacontext_sources
+        default_entity_id: sensor.household_sources
+        state: |-
+          v1
+        attributes:
+          adult_1: person.adult_1
+          adult_2: person.adult_2
+          bed_1: input_select.bed_adult_1
+          bed_2: input_select.bed_adult_2
+          sitter: input_boolean.babysitter
+          holiday: input_boolean.holiday_mode
+          approach: binary_sensor.approaching_home
+          rest: input_boolean.manual_rest
+          quiet: binary_sensor.bedroom_quiet_time
+          lights: input_boolean.auto_lights
+          motion: "{{ ['binary_sensor.hall_motion','binary_sensor.kitchen_motion','binary_sensor.lounge_motion'] }}"
+          extra: "{{ [] }}"
+          tv: "{{ ['media_player.lounge_tv'] }}"
+          music: "{{ ['media_player.music'] }}"
+          cooking: "{{ [] }}"
+          showering: "{{ [] }}"
+          laundry: "{{ [] }}"
+          gaming: "{{ [] }}"
+      - name: Household override
+        unique_id: hacontext_override
+        default_entity_id: sensor.household_override
+        state: |-
+          {% set m = states('input_select.household_override_choice') %}
+          {{ m if is_state('timer.household_override','active') and m not in ['unknown','unavailable'] else 'Automatic' }}
+      - name: Household occupancy
+        unique_id: hacontext_occupancy
+        default_entity_id: sensor.household_occupancy
+        state: |-
+          {% if states(state_attr('sensor.household_sources', 'holiday') or 'sensor.unmapped') == 'on' %}Holiday
+          {% elif is_state('binary_sensor.household_adult_home', 'on') %}Home
+          {% elif is_state('binary_sensor.household_protected', 'on') or is_state('binary_sensor.household_activity', 'on') %}Occupied
+          {% elif not is_state('binary_sensor.household_vacant_candidate', 'on') %}Uncertain
+          {% elif states(state_attr('sensor.household_sources', 'approach') or 'sensor.unmapped') == 'on' and is_state('binary_sensor.household_departed', 'on') %}Returning
+          {% elif is_state('binary_sensor.household_empty', 'on') %}Away
+          {% elif is_state('binary_sensor.household_departed', 'on') and is_state('binary_sensor.household_motion', 'on') %}Occupied
+          {% elif is_state('binary_sensor.household_departed', 'on') %}Uncertain
+          {% elif is_state('binary_sensor.household_checking', 'on') %}Checking
+          {% else %}Leaving{% endif %}
+      - name: Household confidence
+        unique_id: hacontext_confidence
+        default_entity_id: sensor.household_confidence
+        state: |-
+          {% set o = states('sensor.household_occupancy') %}
+          {{ 'Low' if not is_state('binary_sensor.household_inputs_valid', 'on') or o in ['Uncertain','unknown','unavailable'] else 'High' if o in ['Home','Away','Holiday'] else 'Medium' }}
+      - name: Household phase
+        unique_id: hacontext_phase
+        default_entity_id: sensor.household_phase
+        state: |-
+          {% set h = now().hour %}
+          {{ 'Sleeping' if is_state('binary_sensor.household_all_settled', 'on') else 'Early riser' if 4 <= h < 9 and is_state('binary_sensor.household_resting', 'on') else 'Late night' if h < 6 or h >= 23 else 'Morning' if h < 10 else 'Day' if h < 15 else 'Afternoon' if h < 18 else 'Evening' if h < 21 else 'Wind-down' }}
+      - name: Household quiet level
+        unique_id: hacontext_quiet_level
+        default_entity_id: sensor.household_quiet_level
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 4 if states('sensor.household_override') == 'Do not disturb' or not is_state('binary_sensor.household_inputs_valid', 'on') else 3 if p == 'Sleeping' else 2 if is_state('binary_sensor.household_resting', 'on') or states(state_attr('sensor.household_sources', 'quiet') or 'sensor.unmapped') == 'on' or p in ['Late night','Early riser'] else 1 if p == 'Wind-down' or is_state('binary_sensor.household_activity', 'on') or states('sensor.household_override') in ['Movie','Working from home','Entertaining'] else 0 }}
+      - name: Household main bedroom brightness
+        unique_id: hacontext_main_bedroom_brightness
+        default_entity_id: sensor.household_main_bedroom_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if is_state('binary_sensor.household_resting', 'on') or states(state_attr('sensor.household_sources', 'quiet') or 'sensor.unmapped') != 'off' or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household children brightness
+        unique_id: hacontext_children_brightness
+        default_entity_id: sensor.household_children_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if now().hour >= 21 or now().hour < 7 or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household hall brightness
+        unique_id: hacontext_hall_brightness
+        default_entity_id: sensor.household_hall_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if false or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household kitchen brightness
+        unique_id: hacontext_kitchen_brightness
+        default_entity_id: sensor.household_kitchen_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if false or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household lounge brightness
+        unique_id: hacontext_lounge_brightness
+        default_entity_id: sensor.household_lounge_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if states('sensor.household_override') == 'Movie' or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household outside brightness
+        unique_id: hacontext_outside_brightness
+        default_entity_id: sensor.household_outside_brightness
+        state: |-
+          {% set p = states('sensor.household_phase') %}
+          {{ 0 if false or states('sensor.household_quiet_level') | int(4) >= 4 else 8 if p == 'Sleeping' else 20 if p == 'Early riser' else 35 if p == 'Late night' or states('sensor.household_quiet_level') | int(4) >= 2 else 65 if p == 'Wind-down' else 100 }}
+      - name: Household reason
+        unique_id: hacontext_reason
+        default_entity_id: sensor.household_reason
+        state: |-
+          {% if not is_state('input_boolean.household_ready','on') %}Startup hold
+          {% elif not is_state('binary_sensor.household_inputs_valid', 'on') %}Check trackers, motion and required helpers
+          {% elif states(state_attr('sensor.household_sources', 'holiday') or 'sensor.unmapped') == 'on' %}Holiday controller has priority
+          {% elif not states('sensor.household_override') == 'Automatic' %}Manual override · {{ states('sensor.household_override') }}
+          {% elif is_state('binary_sensor.household_resting', 'on') %}Someone is resting
+          {% elif is_state('binary_sensor.household_protected', 'on') %}Sitter or additional resident
+          {% elif is_state('binary_sensor.household_activity', 'on') %}Activity detected
+          {% elif not is_state('binary_sensor.household_media_known', 'on') %}Media unavailable
+          {% elif is_state('binary_sensor.household_motion', 'on') %}Indoor motion within 30 minutes
+          {% else %}{{ states('sensor.household_occupancy') }} · {{ states('sensor.household_phase') }}{% endif %}
+    binary_sensor:
+      - name: Household motion
+        unique_id: hacontext_motion
+        default_entity_id: binary_sensor.household_motion
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'motion') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+        delay_off: "00:30:00"
+      - name: Household extra
+        unique_id: hacontext_extra
+        default_entity_id: binary_sensor.household_extra
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'extra') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+      - name: Household tv
+        unique_id: hacontext_tv
+        default_entity_id: binary_sensor.household_tv
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'tv') or []) | map('states') | select('in', ['on','playing','paused','buffering']) | list | count > 0 }}
+      - name: Household music
+        unique_id: hacontext_music
+        default_entity_id: binary_sensor.household_music
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'music') or []) | map('states') | select('in', ['playing','buffering']) | list | count > 0 }}
+      - name: Household cooking
+        unique_id: hacontext_cooking
+        default_entity_id: binary_sensor.household_cooking
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'cooking') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+      - name: Household showering
+        unique_id: hacontext_showering
+        default_entity_id: binary_sensor.household_showering
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'showering') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+      - name: Household laundry
+        unique_id: hacontext_laundry
+        default_entity_id: binary_sensor.household_laundry
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'laundry') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+      - name: Household gaming
+        unique_id: hacontext_gaming
+        default_entity_id: binary_sensor.household_gaming
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'gaming') or []) | map('states') | select('in', ['on','home']) | list | count > 0 }}
+      - name: Household inputs valid
+        unique_id: hacontext_inputs_valid
+        default_entity_id: binary_sensor.household_inputs_valid
+        state: |-
+          {{ states(state_attr('sensor.household_sources', 'adult_1') or 'sensor.unmapped') not in ['unknown','unavailable','none',''] and
+             states(state_attr('sensor.household_sources', 'adult_2') or 'sensor.unmapped') not in ['unknown','unavailable','none',''] and
+             states(state_attr('sensor.household_sources', 'sitter') or 'sensor.unmapped') in ['on','off'] and
+             states(state_attr('sensor.household_sources', 'holiday') or 'sensor.unmapped') in ['on','off'] and
+             states(state_attr('sensor.household_sources', 'rest') or 'sensor.unmapped') in ['on','off'] and
+             states(state_attr('sensor.household_sources', 'quiet') or 'sensor.unmapped') in ['on','off'] and
+             state_attr('sensor.household_sources', 'motion') and (state_attr('sensor.household_sources', 'motion') or []) | map('states') | reject('in',['on','off']) | list | count == 0 }}
+      - name: Household adult home
+        unique_id: hacontext_adult_home
+        default_entity_id: binary_sensor.household_adult_home
+        state: |-
+          {{ states(state_attr('sensor.household_sources', 'adult_1') or 'sensor.unmapped') == 'home' or states(state_attr('sensor.household_sources', 'adult_2') or 'sensor.unmapped') == 'home' }}
+      - name: Household resting
+        unique_id: hacontext_resting
+        default_entity_id: binary_sensor.household_resting
+        state: |-
+          {{ (states(state_attr('sensor.household_sources', 'adult_1') or 'sensor.unmapped') == 'home' and states(state_attr('sensor.household_sources', 'bed_1') or 'sensor.unmapped') == 'In bed') or (states(state_attr('sensor.household_sources', 'adult_2') or 'sensor.unmapped') == 'home' and states(state_attr('sensor.household_sources', 'bed_2') or 'sensor.unmapped') == 'In bed') or states(state_attr('sensor.household_sources', 'rest') or 'sensor.unmapped') == 'on' or states('sensor.household_override') == 'Someone resting' }}
+      - name: Household all settled
+        unique_id: hacontext_all_settled
+        default_entity_id: binary_sensor.household_all_settled
+        state: |-
+          {{ is_state('binary_sensor.household_adult_home', 'on') and (states(state_attr('sensor.household_sources', 'adult_1') or 'sensor.unmapped') != 'home' or states(state_attr('sensor.household_sources', 'bed_1') or 'sensor.unmapped') == 'In bed') and (states(state_attr('sensor.household_sources', 'adult_2') or 'sensor.unmapped') != 'home' or states(state_attr('sensor.household_sources', 'bed_2') or 'sensor.unmapped') == 'In bed') }}
+      - name: Household protected
+        unique_id: hacontext_protected
+        default_entity_id: binary_sensor.household_protected
+        state: |-
+          {{ states(state_attr('sensor.household_sources', 'sitter') or 'sensor.unmapped') == 'on' or is_state('binary_sensor.household_extra', 'on') or is_state('binary_sensor.household_resting', 'on') or states('sensor.household_override') != 'Automatic' }}
+      - name: Household activity
+        unique_id: hacontext_activity
+        default_entity_id: binary_sensor.household_activity
+        state: |-
+          {{ is_state('binary_sensor.household_tv', 'on') or is_state('binary_sensor.household_music', 'on') or is_state('binary_sensor.household_cooking', 'on') or is_state('binary_sensor.household_showering', 'on') or is_state('binary_sensor.household_gaming', 'on') }}
+      - name: Household media known
+        unique_id: hacontext_media_known
+        default_entity_id: binary_sensor.household_media_known
+        state: |-
+          {{ (state_attr('sensor.household_sources', 'tv') or []) | map('states') | select('in',['unknown','unavailable']) | list | count == 0 and (state_attr('sensor.household_sources', 'music') or []) | map('states') | select('in',['unknown','unavailable']) | list | count == 0 and (state_attr('sensor.household_sources', 'cooking') or []) | map('states') | select('in',['unknown','unavailable']) | list | count == 0 and (state_attr('sensor.household_sources', 'showering') or []) | map('states') | select('in',['unknown','unavailable']) | list | count == 0 and (state_attr('sensor.household_sources', 'gaming') or []) | map('states') | select('in',['unknown','unavailable']) | list | count == 0 }}
+      - name: Household vacant candidate
+        unique_id: hacontext_vacant_candidate
+        default_entity_id: binary_sensor.household_vacant_candidate
+        state: |-
+          {{ is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_adult_home', 'off') and is_state('binary_sensor.household_protected', 'off') and is_state('binary_sensor.household_activity', 'off') and is_state('binary_sensor.household_media_known', 'on') }}
+      - name: Household checking
+        unique_id: hacontext_checking
+        default_entity_id: binary_sensor.household_checking
+        state: |-
+          {{ is_state('binary_sensor.household_vacant_candidate', 'on') }}
+        delay_on: "00:02:00"
+      - name: Household departed
+        unique_id: hacontext_departed
+        default_entity_id: binary_sensor.household_departed
+        state: |-
+          {{ is_state('binary_sensor.household_vacant_candidate', 'on') }}
+        delay_on: "00:07:00"
+      - name: Household long absence
+        unique_id: hacontext_long_absence
+        default_entity_id: binary_sensor.household_long_absence
+        state: |-
+          {{ is_state('binary_sensor.household_vacant_candidate', 'on') }}
+        delay_on: "00:15:00"
+      - name: Household startup clear
+        unique_id: hacontext_startup_clear
+        default_entity_id: binary_sensor.household_startup_clear
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') }}
+        delay_on: "00:28:00"
+      - name: Household empty
+        unique_id: hacontext_empty
+        default_entity_id: binary_sensor.household_empty
+        state: |-
+          {{ is_state('binary_sensor.household_startup_clear', 'on') and is_state('binary_sensor.household_departed', 'on') and is_state('binary_sensor.household_vacant_candidate', 'on') and is_state('binary_sensor.household_motion', 'off') and states(state_attr('sensor.household_sources', 'approach') or 'sensor.unmapped') == 'off' }}
+      - name: Household settled
+        unique_id: hacontext_settled
+        default_entity_id: binary_sensor.household_settled
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') == 'Home' and is_state('binary_sensor.household_all_settled', 'on') and is_state('binary_sensor.household_activity', 'off') and is_state('binary_sensor.household_media_known', 'on') and states('sensor.household_override') == 'Automatic' and is_state('binary_sensor.household_extra', 'off') and states(state_attr('sensor.household_sources', 'rest') or 'sensor.unmapped') == 'off' and states(state_attr('sensor.household_sources', 'sitter') or 'sensor.unmapped') == 'off' and (state_attr('sensor.household_sources', 'motion') or []) | map('states') | reject('eq','off') | list | count == 0 }}
+        delay_on: "00:10:00"
+      - name: Household recommend auto lights
+        unique_id: hacontext_recommend_auto_lights
+        default_entity_id: binary_sensor.household_recommend_auto_lights
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') in ['Home','Occupied'] and states(state_attr('sensor.household_sources', 'lights') or 'sensor.unmapped') == 'on' and states('sensor.household_quiet_level') | int(4) < 4 }}
+      - name: Household allow auto lights
+        unique_id: hacontext_allow_auto_lights
+        default_entity_id: binary_sensor.household_allow_auto_lights
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_auto_lights', 'on') }}
+      - name: Household recommend bright lights
+        unique_id: hacontext_recommend_bright_lights
+        default_entity_id: binary_sensor.household_recommend_bright_lights
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_auto_lights', 'on') and states('sensor.household_quiet_level') | int(4) == 0 }}
+      - name: Household allow bright lights
+        unique_id: hacontext_allow_bright_lights
+        default_entity_id: binary_sensor.household_allow_bright_lights
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_bright_lights', 'on') }}
+      - name: Household recommend voice
+        unique_id: hacontext_recommend_voice
+        default_entity_id: binary_sensor.household_recommend_voice
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') == 'Home' and 8 <= now().hour < 22 and states('sensor.household_quiet_level') | int(4) == 0 }}
+      - name: Household allow voice
+        unique_id: hacontext_allow_voice
+        default_entity_id: binary_sensor.household_allow_voice
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_voice', 'on') }}
+      - name: Household recommend entertainment
+        unique_id: hacontext_recommend_entertainment
+        default_entity_id: binary_sensor.household_recommend_entertainment
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_voice', 'on') and states('sensor.household_override') == 'Automatic' }}
+      - name: Household allow entertainment
+        unique_id: hacontext_allow_entertainment
+        default_entity_id: binary_sensor.household_allow_entertainment
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_entertainment', 'on') }}
+      - name: Household recommend music start
+        unique_id: hacontext_recommend_music_start
+        default_entity_id: binary_sensor.household_recommend_music_start
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_entertainment', 'on') and is_state('binary_sensor.household_music', 'off') }}
+      - name: Household allow music start
+        unique_id: hacontext_allow_music_start
+        default_entity_id: binary_sensor.household_allow_music_start
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_music_start', 'on') }}
+      - name: Household recommend vacuum
+        unique_id: hacontext_recommend_vacuum
+        default_entity_id: binary_sensor.household_recommend_vacuum
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') == 'Away' and is_state('binary_sensor.household_empty', 'on') and is_state('binary_sensor.household_long_absence', 'on') and 8 <= now().hour < 22 and states('sensor.household_quiet_level') | int(4) < 2 }}
+      - name: Household allow vacuum
+        unique_id: hacontext_allow_vacuum
+        default_entity_id: binary_sensor.household_allow_vacuum
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_vacuum', 'on') }}
+      - name: Household recommend noisy appliances
+        unique_id: hacontext_recommend_noisy_appliances
+        default_entity_id: binary_sensor.household_recommend_noisy_appliances
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and 8 <= now().hour < 22 and states('sensor.household_quiet_level') | int(4) == 0 and states('sensor.household_override') == 'Automatic' and states('sensor.household_occupancy') in ['Home','Away'] }}
+      - name: Household allow noisy appliances
+        unique_id: hacontext_allow_noisy_appliances
+        default_entity_id: binary_sensor.household_allow_noisy_appliances
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_noisy_appliances', 'on') }}
+      - name: Household recommend away shutdown
+        unique_id: hacontext_recommend_away_shutdown
+        default_entity_id: binary_sensor.household_recommend_away_shutdown
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') == 'Away' and is_state('binary_sensor.household_empty', 'on') }}
+      - name: Household allow away shutdown
+        unique_id: hacontext_allow_away_shutdown
+        default_entity_id: binary_sensor.household_allow_away_shutdown
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_away_shutdown', 'on') }}
+      - name: Household recommend goodnight
+        unique_id: hacontext_recommend_goodnight
+        default_entity_id: binary_sensor.household_recommend_goodnight
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and (now() >= today_at('21:30') or now().hour < 3) and is_state('binary_sensor.household_settled', 'on') and states('sensor.household_occupancy') == 'Home' and states('input_text.household_last_night') != (now()-timedelta(hours=4)).date() | string }}
+        delay_off: "00:01:00"
+      - name: Household allow goodnight
+        unique_id: hacontext_allow_goodnight
+        default_entity_id: binary_sensor.household_allow_goodnight
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_goodnight', 'on') }}
+      - name: Household recommend comfort
+        unique_id: hacontext_recommend_comfort
+        default_entity_id: binary_sensor.household_recommend_comfort
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') in ['Home','Occupied'] and states('sensor.household_quiet_level') | int(4) < 4 }}
+      - name: Household allow comfort
+        unique_id: hacontext_allow_comfort
+        default_entity_id: binary_sensor.household_allow_comfort
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_comfort', 'on') }}
+      - name: Household recommend welcome
+        unique_id: hacontext_recommend_welcome
+        default_entity_id: binary_sensor.household_recommend_welcome
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_voice', 'on') and states('sensor.household_override') == 'Automatic' and states('sensor.household_arrival') in ['Welcome','Fresh arrival'] and as_timestamp(now()) - as_timestamp(states.sensor.household_arrival.last_changed, 0) < 120 }}
+      - name: Household allow welcome
+        unique_id: hacontext_allow_welcome
+        default_entity_id: binary_sensor.household_allow_welcome
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_welcome', 'on') }}
+      - name: Household recommend blinds open
+        unique_id: hacontext_recommend_blinds_open
+        default_entity_id: binary_sensor.household_recommend_blinds_open
+        state: |-
+          {{ is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and states('sensor.household_occupancy') == 'Home' and states('sensor.household_quiet_level') | int(4) == 0 and 7 <= now().hour < 18 and is_state('sun.sun','above_horizon') }}
+      - name: Household allow blinds open
+        unique_id: hacontext_allow_blinds_open
+        default_entity_id: binary_sensor.household_allow_blinds_open
+        state: |-
+          {{ is_state('input_boolean.household_context_enabled','on') and is_state('input_boolean.household_ready','on') and is_state('binary_sensor.household_inputs_valid', 'on') and is_state('binary_sensor.household_recommend_blinds_open', 'on') }}
+  - triggers:
+      - trigger: state
+        entity_id: binary_sensor.household_adult_home
+        from: "off"
+        to: "on"
+        id: arrival
+      - trigger: state
+        entity_id: binary_sensor.household_adult_home
+        to: "off"
+        id: reset
+      - trigger: homeassistant
+        event: start
+        id: reset
+    sensor:
+      - name: Household arrival
+        unique_id: hacontext_arrival
+        default_entity_id: sensor.household_arrival
+        state: |-
+          {% if trigger.id != 'arrival' or not is_state('input_boolean.household_ready','on') or not is_state('binary_sensor.household_inputs_valid','on') %}
+            None pending
+          {% else %}
+            {% set seconds = (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() %}
+            {% set valid = states.binary_sensor.household_inputs_valid.last_changed <= trigger.from_state.last_changed %}
+            {{ 'Ignored' if seconds < 300 else 'Silent' if not valid or seconds < 900 else 'Fresh arrival' if seconds > 18000 else 'Welcome' }}
+          {% endif %}
